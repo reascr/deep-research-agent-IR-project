@@ -62,6 +62,12 @@ _eval_dir = Path(__file__).resolve().parent
 _project_root = _eval_dir.parent
 sys.path.insert(0, str(_project_root))
 
+# Add repository root to import the verification agent
+_repo_root = _project_root.parent
+sys.path.insert(0, str(_repo_root))
+
+from verification_agent.verification_pipeline import VerificationPipeline
+
 from utils.general_utils import set_seed
 from c5_task_evaluation.methods.retrieval_augmented_models import NoRetrieval, SingleRetrieval, ReAct_Model, SelfAsk_Model, SearchO1_Model, ReSearch_Model, SearchR1_Model, StepSearch_Model
 from c5_task_evaluation.metrics.generation_eval_metrics import (
@@ -417,6 +423,15 @@ def run_generation_evaluation(args):
     else:
         # Single-GPU path
         model = initialize_model(args)
+        verification_pipeline = (
+            VerificationPipeline(
+                model,
+                version=args.verification_version
+            )
+            if args.verification
+            else None
+        )
+        
         print("\n=== Starting Evaluation ===")
         new_queries_processed = 0
         n_single = len(filtered_dataset_items)
@@ -446,7 +461,23 @@ def run_generation_evaluation(args):
                         reasoning_path, prediction = model.inference(query, qid=qid)
                     else:
                         reasoning_path, prediction = model.inference(query, qid=qid)
+
+                    # Verification Agent
+                    verification_info = None
+
+                    if verification_pipeline is not None:
+                        reasoning_path, prediction, verification_info = (
+                            verification_pipeline.run(
+                                query=query,
+                                reasoning_path=reasoning_path,
+                                prediction=prediction,
+                                qid=qid
+                            )
+                        )
+
                     soft_matches = {}
+                    
+                    
                     for pct in tolerance_percentages:
                         match_result = soft_exact_match(prediction, gt_answer, decimals=3, tolerance_pct=pct)
                         soft_matches[pct] = match_result['soft_match']
@@ -467,6 +498,9 @@ def run_generation_evaluation(args):
                         "soft_matches": soft_matches,
                         "reasoning_path": path_for_output,
                     }
+                    if verification_info is not None:
+                        result_item["verification"] = verification_info
+                        
                     if args.generation_method == 'deep_research':
                         _, retrieval_metrics, trec_lines = _deep_research_interleave_and_metrics(qid, reasoning_path, args, _get_passage_id)
                         trec_lines_all.extend(trec_lines)
@@ -1201,7 +1235,31 @@ def main():
     parser.add_argument('--output_dir', type=str, default=None, help='Output directory (default: auto-generated)')
     parser.add_argument('--limit', type=int, default=None, help='Limit number of samples to process (for testing, default: None = process all)')
 
+    parser.add_argument('--verification',action='store_true',default=False,help='Enable rule-based verification for Search-o1')
+    parser.add_argument('--verification_version',type=str,choices=['v1', 'v2'],default='v1',help='Version of the corrective strategy')
     args = parser.parse_args()
+    
+    if args.verification:
+
+        if (
+            args.pipeline != "generation"
+            or args.generation_method != "deep_research"
+            or args.deep_research_model != "search_o1"
+        ):
+            parser.error(
+                "--verification is only supported with Search-o1"
+            )
+
+        if args.devices != "0" or (args.num_workers or 1) != 1:
+            parser.error(
+                "Verification currently requires --devices 0 "
+                "and a single worker"
+            )
+
+        if args.output_dir is None:
+            parser.error(
+                "--verification requires a separate --output_dir"
+            )
 
     # Set dataset_name for compatibility
     args.dataset_name = args.dataset
