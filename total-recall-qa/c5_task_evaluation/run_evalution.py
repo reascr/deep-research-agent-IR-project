@@ -56,6 +56,7 @@ import numpy as np
 import multiprocessing
 from pathlib import Path
 from tqdm import tqdm
+import hashlib
 
 # Add project root and this package to path so imports work from any cwd
 _eval_dir = Path(__file__).resolve().parent
@@ -255,7 +256,7 @@ def aggregate_retrieval_metrics_from_file(output_file, k_values):
 def initialize_model(args):
     """Initialize the model based on generation_method and (for deep_research) deep_research_model."""
     print(f"\n=== Initializing Model: {args.generation_method}" + (f" ({args.deep_research_model})" if args.generation_method == 'deep_research' else "") + " ===")
-
+    
     if args.generation_method == 'no_retrieval':
         model = NoRetrieval(args.device, args)
     elif args.generation_method == 'single_retrieval':
@@ -440,6 +441,7 @@ def run_generation_evaluation(args):
                         gt_answer = str(answer.get('value', '')) if isinstance(answer, dict) else str(answer)
                     else:
                         gt_answer = ''
+                    set_seed(args.seed + int(hashlib.md5(str(qid).encode()).hexdigest(), 16) % 100000)
                     if args.generation_method == 'no_retrieval':
                         reasoning_path, prediction = model.inference(query)
                     elif args.generation_method == 'single_retrieval':
@@ -885,6 +887,7 @@ def _generation_worker(rank, device_id, args, items_subset):
                     gt_answer = str(answer.get('value', '')) if isinstance(answer, dict) else str(answer)
                 else:
                     gt_answer = ''
+                set_seed(args.seed + int(hashlib.md5(str(qid).encode()).hexdigest(), 16) % 100000)
                 if args.generation_method == 'no_retrieval':
                     reasoning_path, prediction = model.inference(query)
                 elif args.generation_method == 'single_retrieval':
