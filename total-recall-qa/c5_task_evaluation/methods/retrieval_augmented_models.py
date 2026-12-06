@@ -32,6 +32,9 @@ class BasicRAG:
             self.generator = LLMGenerator_api(args.model_name_or_path)
         elif args.model_source == 'hf_local':
             backbone_model = transformers.AutoModelForCausalLM.from_pretrained(args.model_name_or_path, dtype=torch.bfloat16, device_map="auto") # attn_implementation="eager"
+            if getattr(args, 'lora_adapter', None):
+                from peft import PeftModel
+                backbone_model = PeftModel.from_pretrained(backbone_model, args.lora_adapter)
             backbone_tokenizer = transformers.AutoTokenizer.from_pretrained(args.model_name_or_path)
             self.generator = LLMGenerator_hf_local(backbone_model, backbone_tokenizer, device, args)
         else:
@@ -666,7 +669,11 @@ class SearchO1_Model(BasicRAG):
         prev_reasoning = ' '.join([step['think'] for step in path])
         rid_input_prompt = get_webpage_to_reasonchain_instruction(prev_reasoning, search_query, docs_text)
         rid_messages = [{"role": "user", "content": rid_input_prompt}]
-        rid_output_text, _ = self.generator.generate(rid_messages)
+        if getattr(self.args, 'lora_adapter', None):
+            with self.generator.generator.disable_adapter():
+                rid_output_text, _ = self.generator.generate(rid_messages)
+        else:
+            rid_output_text, _ = self.generator.generate(rid_messages)
         rid_output_text_ = self.get_search_results(rid_output_text)
         return rid_output_text_
 

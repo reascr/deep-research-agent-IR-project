@@ -1200,6 +1200,7 @@ def main():
     parser.add_argument('--devices', type=str, default=None, help='Comma-separated GPU IDs (e.g. "0,1,2,3"). If not set, all available GPUs are used automatically. Set to "0" to force single-GPU.')
     parser.add_argument('--num_workers', type=int, default=None, help='Number of CPU workers for parallel runs: retrieval with BM25 (CPU-only), or generation on CPU (e.g. API models). Enables multi-process parallelism. Default: 1 for generation; for retrieval BM25 same as devices or 1.')
     parser.add_argument('--seed', type=int, default=42, help='Random seed (default: 42)')
+    parser.add_argument('--lora_adapter', type=str, default=None, help='Path to a trained LoRA adapter (optional)')
     parser.add_argument('--run', type=str, default='run_1', help='Run identifier (default: run_1)')
     parser.add_argument('--output_dir', type=str, default=None, help='Output directory (default: auto-generated)')
     parser.add_argument('--limit', type=int, default=None, help='Limit number of samples to process (for testing, default: None = process all)')
