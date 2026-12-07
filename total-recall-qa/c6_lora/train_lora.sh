@@ -5,7 +5,7 @@
 #SBATCH --qos=csedu-normal
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=32G
+#SBATCH --mem=24G
 #SBATCH --time=03:00:00
 #SBATCH --output=train_lora_%j.log
 set -e

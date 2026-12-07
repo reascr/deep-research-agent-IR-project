@@ -8,6 +8,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from peft import LoraConfig
 from trl import SFTTrainer, SFTConfig
 
+import trl.kernels.chunked_logprob
+trl.kernels.chunked_logprob._MM_OUT_DTYPE = False
+
 model_name = "Qwen/Qwen2.5-7B-Instruct"
 data_file = "c6_lora/train.jsonl"
 output_folder = "c6_lora/adapter"
