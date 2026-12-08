@@ -31,12 +31,7 @@ class BasicRAG:
         if args.model_source == 'api':
             self.generator = LLMGenerator_api(args.model_name_or_path)
         elif args.model_source == 'hf_local':
-            # Cluster GPUs have only 11 GB: put less of the model on GPU 0 so long questions fit
-            if torch.cuda.device_count() == 2:
-                max_memory = {0: "7GiB", 1: "9GiB"}
-            else:
-                max_memory = None
-            backbone_model = transformers.AutoModelForCausalLM.from_pretrained(args.model_name_or_path, dtype=torch.bfloat16, device_map="auto", max_memory=max_memory)
+            backbone_model = transformers.AutoModelForCausalLM.from_pretrained(args.model_name_or_path, dtype=torch.bfloat16, device_map="auto") # attn_implementation="eager"
             if getattr(args, 'lora_adapter', None):
                 from peft import PeftModel
                 backbone_model = PeftModel.from_pretrained(backbone_model, args.lora_adapter)

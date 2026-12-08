@@ -447,7 +447,13 @@ def run_generation_evaluation(args):
                     elif args.generation_method == 'single_retrieval':
                         reasoning_path, prediction = model.inference(query, qid=qid)
                     else:
-                        reasoning_path, prediction = model.inference(query, qid=qid)
+                        try:
+                            reasoning_path, prediction = model.inference(query, qid=qid)
+                        except torch.OutOfMemoryError:
+                            # Question too long for the 11 GB GPUs: count it as wrong and continue
+                            print(f"Out of GPU memory on {qid}, skipped", flush=True)
+                            torch.cuda.empty_cache()
+                            reasoning_path, prediction = [{'think': 'OUT_OF_MEMORY', 'prediction': None}], None
                     soft_matches = {}
                     for pct in tolerance_percentages:
                         match_result = soft_exact_match(prediction, gt_answer, decimals=3, tolerance_pct=pct)
