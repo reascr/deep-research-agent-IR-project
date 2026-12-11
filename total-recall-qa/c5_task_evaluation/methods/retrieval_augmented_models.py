@@ -8,7 +8,7 @@ import transformers
 from bs4 import BeautifulSoup
 
 from utils.general_utils import passages2string
-from c5_task_evaluation.src.llm_generator import LLMGenerator_api, LLMGenerator_hf_local, StopOnSequence
+from c5_task_evaluation.src.llm_generator import LLMGenerator_api, LLMGenerator_hf_local, LLMGenerator_vllm, StopOnSequence
 from c5_task_evaluation.src.retrieval_models_local import BM25Retriever, RerankRetriever, DenseRetriever, OracleRetriever, PrecomputedRetriever,    SPLADERetriever
 from c5_task_evaluation.prompts.prompt_templetes import (
     SYSTEM_PROMPT_NO_RETRIEVAL,
@@ -24,14 +24,32 @@ from c5_task_evaluation.prompts.prompt_templetes import (
 )
 
 class BasicRAG:
-    def __init__(self, device, args):
+    def __init__(self, device, args, generator=None):
         self.args = args
         
         # --- Generators
-        if args.model_source == 'api':
-            self.generator = LLMGenerator_api(args.model_name_or_path)
+        """ if args.model_source == 'api':
+            self.generator = LLMGenerator_api(args.model_name_or_path) """
+        if generator is not None:
+            self.generator = generator
+
+        elif args.model_source == 'api':
+            self.generator = LLMGenerator_api(args.model_name_or_path)  
+            
+        elif args.model_source == 'vllm':
+            backbone_tokenizer = transformers.AutoTokenizer.from_pretrained(
+                args.model_name_or_path
+            )
+
+            self.generator = LLMGenerator_vllm(
+                args.model_name_or_path,
+                backbone_tokenizer,
+                args
+            ) 
+            
+            
         elif args.model_source == 'hf_local':
-            backbone_model = transformers.AutoModelForCausalLM.from_pretrained(args.model_name_or_path, dtype=torch.bfloat16, device_map="auto") # attn_implementation="eager"
+            backbone_model = transformers.AutoModelForCausalLM.from_pretrained(args.model_name_or_path, dtype=torch.bfloat16, device_map="balanced_low_0") # attn_implementation="eager"
             backbone_tokenizer = transformers.AutoTokenizer.from_pretrained(args.model_name_or_path)
             self.generator = LLMGenerator_hf_local(backbone_model, backbone_tokenizer, device, args)
         else:
@@ -60,7 +78,7 @@ class BasicRAG:
     def get_unique_docs(self, docs_lst:list):
         return list({doc['id']: doc for doc in docs_lst}.values())
 
-    def _search_for_step(self, query, qid=None):
+    def _search_for_step(self, query, qid=None, top_k=None):
         """
         For deep_research: retrieve up to max(retrieval_eval_ks), return (docs_for_llm, ranked_list).
         docs_for_llm = first retrieval_topk (for prompt); ranked_list = [(doc, score), ...] for evaluation.
@@ -70,7 +88,8 @@ class BasicRAG:
             docs = self.retriever.search(query, qid=qid)
             return docs, None
         eval_k = max(self.args.retrieval_eval_ks) if getattr(self.args, 'retrieval_eval_ks', None) else 1000
-        topk = getattr(self.args, 'retrieval_topk', 3)
+        #topk = getattr(self.args, 'retrieval_topk', 3)
+        topk = top_k if top_k is not None else getattr(self.args, 'retrieval_topk', 3)
         docs, scores = self.retriever.search(query, num=eval_k, return_score=True, qid=qid)
         if not docs:
             return [], []
@@ -625,8 +644,12 @@ class ReAct_Model(BasicRAG):
         return reasoning_path, pred_answer
 
 class SearchO1_Model(BasicRAG):
-    def __init__(self, device, args):
-        super().__init__(device, args)
+    # def __init__(self, device, args):
+    #     super().__init__(device, args)
+        
+    def __init__(self, device, args, generator=None):
+        super().__init__(device, args, generator=generator)
+        
         # Define special tokens
         self.BEGIN_SEARCH_QUERY = "<|begin_search_query|>"
         self.END_SEARCH_QUERY = "<|end_search_query|>"
@@ -639,6 +662,18 @@ class SearchO1_Model(BasicRAG):
         # 
         self.answer_template = '\\boxed{answer}'
         self.current_step_template = '\n{think}\n<|begin_search_query|>{search_query}<|end_search_query|>\n<|begin_search_result|>{search_result}<|end_search_result|>\n'
+
+        # Optional V3 stop-time verification; no extra model is loaded.
+        self.retrieval_verifier = None
+        self.max_corrective_searches = getattr(args, 'max_corrective_searches', 3)
+        if getattr(args, 'retrieval_verification', False):
+            if self.max_corrective_searches <= 0:
+                raise ValueError('max_corrective_searches must be positive')
+            project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
+            if project_root not in sys.path:
+                sys.path.insert(0, project_root)
+            from retrieval_verification_agent.retrieval_verifier import RetrievalVerifier
+            self.retrieval_verifier = RetrievalVerifier(self.generator)
 
     def get_reasoning_think(self, text: str) -> str:
         pattern = re.compile(rf"(.*?){re.escape(self.BEGIN_SEARCH_QUERY)}", re.DOTALL)
@@ -675,6 +710,9 @@ class SearchO1_Model(BasicRAG):
         messages = [{"role": "user", "content": input_prompt}]
         
         reasoning_path = []
+        verification_history = []
+        corrective_searches = 0
+        stop_reason = 'max_iter'
         for idx in range(self.args.max_iter):
             # -- One step generation
             output_text, output = self.generator.generate(
@@ -683,12 +721,50 @@ class SearchO1_Model(BasicRAG):
                 temperature=generation_temp
             )
             
-            if (output[-1].item() in self.generator.curr_eos) or (idx+1 == self.args.max_iter):
-                break # Don't perform another retrieval or prompt construction
-            
-            # -- Extract info
-            tmp_think = self.get_reasoning_think(output_text).replace("\n", ' ').replace("\n\n", ' ') if self.get_reasoning_think(output_text) else ''
-            tmp_query = self.get_search_query(output_text)
+            # Never spend the last iteration on a search whose results
+            # cannot be used in a subsequent generation.
+            if idx + 1 == self.args.max_iter:
+                break
+
+            corrective_step = False
+            verification_result = None
+            if output[-1].item() in self.generator.curr_eos:
+                if self.retrieval_verifier is None:
+                    stop_reason = 'original_stop'
+                    break
+                if corrective_searches >= self.max_corrective_searches:
+                    stop_reason = 'correction_budget'
+                    break
+
+                candidate_answer = self.get_boxed_answer(output_text)
+                candidate_think = self.get_last_think(output_text) or output_text
+                verification_path = reasoning_path + [
+                    {'think': candidate_think, 'prediction': candidate_answer}
+                ]
+                verification_result = self.retrieval_verifier.verify(
+                    question=question,
+                    reasoning_path=verification_path,
+                    candidate_answer=candidate_answer,
+                )
+                verification_history.append(verification_result)
+
+                if not verification_result['should_continue']:
+                    if not verification_result['valid_output'] or verification_result.get('fallback_reason'):
+                        stop_reason = 'verification_fallback'
+                    elif verification_result['completeness'] == 'sufficient':
+                        stop_reason = 'retrieval_sufficient'
+                    else:
+                        stop_reason = 'no_actionable_gap'
+                    break
+
+                tmp_query = verification_result['search_query']
+                tmp_think = ('Additional retrieval is required. ' + verification_result['explanation']).replace('\n', ' ')
+                corrective_step = True
+                corrective_searches += 1
+            else:
+                # Preserve the original Search-o1 query generation.
+                tmp_think = self.get_reasoning_think(output_text).replace("\n", ' ').replace("\n\n", ' ') if self.get_reasoning_think(output_text) else ''
+                tmp_query = self.get_search_query(output_text)
             if tmp_query:
                 search_docs, ranked_list = self._search_for_step(tmp_query, qid=qid)
                 docs_text = passages2string(search_docs)
@@ -697,6 +773,9 @@ class SearchO1_Model(BasicRAG):
             step_entry = {'think': tmp_think, 'search_query': tmp_query, 'docs': search_docs}
             if ranked_list is not None:
                 step_entry['ranked_list'] = ranked_list
+            if corrective_step:
+                step_entry['corrective_action'] = 'retrieval_verification'
+                step_entry['verification'] = verification_result
             reasoning_path.append(step_entry)
             
             # -- Reason-in-docs
@@ -718,7 +797,15 @@ class SearchO1_Model(BasicRAG):
 
         last_think = self.get_last_think(output_text) if self.get_last_think(output_text) else output_text
         pred_answer = self.get_boxed_answer(output_text)
-        reasoning_path.append({'think': last_think, 'prediction': pred_answer})
+        final_step = {'think': last_think, 'prediction': pred_answer}
+        if self.retrieval_verifier is not None:
+            final_step['retrieval_verification'] = {
+                'verification_calls': len(verification_history),
+                'corrective_searches': corrective_searches,
+                'stop_reason': stop_reason,
+                'verification_history': verification_history,
+            }
+        reasoning_path.append(final_step)
 
         return reasoning_path, pred_answer
 

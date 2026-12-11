@@ -1,7 +1,27 @@
 
 # Local environments and downloaded data
+# Local virtual environments
 .venv/
 .venv312/
-data/
+.venv_old/
+.venv_vllm/
+
+# Downloaded data and model caches
+/data/
+/total-recall-qa/data/
+
+# Python temporary files
 __pycache__/
+*.pyc
+
+# Execution logs
 *.log
+
+# External repositories
+DRA_Uncertainty/
+
+# Temporary vLLM files
+tmp_vllm/
+
+# Old dependencies
+requirements_old.txt

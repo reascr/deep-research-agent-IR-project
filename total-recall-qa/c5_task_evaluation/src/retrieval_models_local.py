@@ -557,6 +557,10 @@ class SPLADERetriever(BaseRetriever):
     def __init__(self, config):
         super().__init__(config)
         device = getattr(config, 'device', torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
+        if getattr(config, "model_source", None) == "vllm":
+            device = torch.device("cpu")
+
+        print(f"SPLADE++ device: {device}", flush=True)
         splade_max_length = getattr(config, 'splade_max_length', 256)
         use_fp16 = getattr(config, 'retrieval_use_fp16', False)
         query_encoder = _SPLADEQueryEncoderForImpact(

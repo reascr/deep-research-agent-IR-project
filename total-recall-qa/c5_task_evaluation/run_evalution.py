@@ -57,16 +57,14 @@ import multiprocessing
 from pathlib import Path
 from tqdm import tqdm
 
-# Add project root and this package to path so imports work from any cwd
+# TRQA imports and sibling verification packages (V1/V2/V3).
 _eval_dir = Path(__file__).resolve().parent
-_project_root = _eval_dir.parent
-sys.path.insert(0, str(_project_root))
+_project_root = _eval_dir.parent  # total-recall-qa
+_repo_root = _project_root.parent  # outer project directory
+for _import_root in (_repo_root, _project_root):
+    if str(_import_root) not in sys.path:
+        sys.path.insert(0, str(_import_root))
 
-# Add repository root to import the verification agent
-_repo_root = _project_root.parent
-sys.path.insert(0, str(_repo_root))
-
-from verification_agent.verification_pipeline import VerificationPipeline
 
 from utils.general_utils import set_seed
 from c5_task_evaluation.methods.retrieval_augmented_models import NoRetrieval, SingleRetrieval, ReAct_Model, SelfAsk_Model, SearchO1_Model, ReSearch_Model, SearchR1_Model, StepSearch_Model
@@ -328,6 +326,19 @@ def run_generation_evaluation(args):
     query_ids, test_dataset = load_dataset(args.dataset_file)
     print(f"Total queries: {len(test_dataset)}")
 
+    # Prevent mixing V3 and older generation runs in a shared output file.
+    if Path(args.output_file).is_file():
+        with open(args.output_file, encoding='utf-8') as existing_file:
+            for line in existing_file:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                existing_v3 = record.get('verifier_version') == 'v3'
+                if existing_v3 != getattr(args, 'retrieval_verification', False):
+                    raise ValueError('Use separate output directories for V3 and other runs')
+                if existing_v3 and record.get('qid') not in test_dataset:
+                    raise ValueError('Existing V3 results do not match the input dataset')
+
     # Get existing results for resumption
     generated_qids = get_existing_results(args.output_file)
     filtered_dataset = {qid: data for qid, data in test_dataset.items() if qid not in generated_qids}
@@ -423,14 +434,15 @@ def run_generation_evaluation(args):
     else:
         # Single-GPU path
         model = initialize_model(args)
-        verification_pipeline = (
-            VerificationPipeline(
-                model,
-                version=args.verification_version
+        
+        # Legacy offline/rule-based correction: import only when enabled.
+        # V3 runs inside SearchO1_Model.inference(), not in this pipeline.
+        verification_pipeline = None
+        if getattr(args, 'verification', False):
+            from verification_agent.verification_pipeline import VerificationPipeline
+            verification_pipeline = VerificationPipeline(
+                model, version=args.verification_version
             )
-            if args.verification
-            else None
-        )
         
         print("\n=== Starting Evaluation ===")
         new_queries_processed = 0
@@ -500,6 +512,21 @@ def run_generation_evaluation(args):
                     }
                     if verification_info is not None:
                         result_item["verification"] = verification_info
+
+                    # V3 diagnostics are produced by SearchO1_Model itself.
+                    if getattr(args, 'retrieval_verification', False):
+                        diagnostics = next(
+                            (step['retrieval_verification']
+                             for step in reversed(reasoning_path)
+                             if 'retrieval_verification' in step),
+                            None
+                        )
+                        if not isinstance(diagnostics, dict):
+                            raise RuntimeError(
+                                'V3 enabled but Search-o1 returned no verification diagnostics'
+                            )
+                        result_item['verifier_version'] = 'v3'
+                        result_item['retrieval_verification'] = diagnostics
                         
                     if args.generation_method == 'deep_research':
                         _, retrieval_metrics, trec_lines = _deep_research_interleave_and_metrics(qid, reasoning_path, args, _get_passage_id)
@@ -1237,7 +1264,35 @@ def main():
 
     parser.add_argument('--verification',action='store_true',default=False,help='Enable rule-based verification for Search-o1')
     parser.add_argument('--verification_version',type=str,choices=['v1', 'v2'],default='v1',help='Version of the corrective strategy')
+    parser.add_argument('--retrieval_verification', action='store_true', default=False,
+                        help='Enable V3 retrieval verification at Search-o1 stopping attempts')
+    parser.add_argument('--max_corrective_searches', type=int, default=3,
+                        help='Maximum verifier-requested searches within max_iter (default: 3)')
+    parser.add_argument('--backend',type=str,default=None,choices=['hf_local', 'vllm'],help='Override the default LLM inference backend')
+    
     args = parser.parse_args()
+
+    if args.retrieval_verification:
+        if (args.pipeline != 'generation'
+                or args.generation_method != 'deep_research'
+                or args.deep_research_model != 'search_o1'):
+            parser.error('--retrieval_verification requires Search-o1 generation')
+        if args.verification:
+            parser.error('Do not combine V3 with --verification')
+        if args.model != 'Qwen/Qwen2.5-7B-Instruct':
+            parser.error('V3 currently supports the local Qwen generator only')
+        if args.max_corrective_searches <= 0:
+            parser.error('--max_corrective_searches must be positive')
+        if args.max_iter < 2:
+            parser.error('V3 requires --max_iter >= 2')
+        if args.devices != '0' or (args.num_workers or 1) != 1:
+            parser.error('V3 requires --devices 0 and a single worker')
+        if args.output_dir is None:
+            parser.error('V3 requires a separate --output_dir')
+        if args.retrieval_topk <= 0 or not args.retrieval_eval_ks or min(args.retrieval_eval_ks) <= 0:
+            parser.error('Retrieval k values must be positive')
+        if args.retrieval_topk > max(args.retrieval_eval_ks):
+            parser.error('--retrieval_topk cannot exceed max(--retrieval_eval_ks)')
     
     if args.verification:
 
@@ -1313,6 +1368,11 @@ def main():
             args.model_source = 'api'
         else:
             args.model_source = 'hf_local'
+            
+    if args.backend is not None:
+        args.model_source = args.backend
+
+    print(f"LLM backend: {args.model_source}")
 
     # Set device and device_ids for multi-GPU (auto-detect all GPUs when --devices not given)
     if getattr(args, 'devices', None):
@@ -1391,8 +1451,8 @@ def main():
         print(f"Error: Dataset file not found: {args.dataset_file}")
         return 1
 
-    # Check if qrel file exists (for retrieval pipeline)
-    if args.pipeline == 'retrieval':
+    # V3 must have qrels to evaluate retrieval improvement.
+    if args.pipeline == 'retrieval' or args.retrieval_verification:
         if not Path(args.qrel_file).exists():
             print(f"Error: Qrel file not found: {args.qrel_file}")
             return 1

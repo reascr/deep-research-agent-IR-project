@@ -96,3 +96,101 @@ class LLMGenerator_hf_local:
         output_text = self.tokenizer.decode(generated_tokens, skip_special_tokens=True)
         
         return output_text, output_
+    
+class LLMGenerator_vllm:
+
+    def __init__(
+        self,
+        generation_model,
+        generation_tokenizer,
+        args
+    ):
+
+        self.generator_model = generation_model
+        self.tokenizer = generation_tokenizer
+        self.args = args
+
+        self.client = OpenAI(
+            base_url=os.getenv(
+                "VLLM_BASE_URL",
+                "http://127.0.0.1:8000/v1"
+            ),
+            api_key="EMPTY",
+            timeout=600.0
+        )
+
+        self.curr_eos = [151645, 151643]
+
+        # Search-o1 stopping sequences
+        self.searcho1_stopping_criteria = [
+            "<|end_search_query|>"
+        ]
+
+        # Other agents
+        self.rar_stopping_criteria = [
+            "</search>"
+        ]
+
+        self.rar_answer_stopping_criteria = [
+            "</answer>"
+        ]
+
+        self.selfask_stopping_criteria = [
+            "Context:",
+            "#",
+            "Intermediate answer:"
+        ]
+
+    def generate(
+        self,
+        messages,
+        stopping_criteria=None,
+        max_new_tokens=1024,
+        do_sample=True,
+        temperature=0.7
+    ):
+
+        input_prompt = self.tokenizer.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=False
+        )
+
+        input_ids = self.tokenizer.encode(
+            input_prompt
+        )
+
+        completion = self.client.completions.create(
+            model=self.generator_model,
+            prompt=input_ids,
+            max_tokens=max_new_tokens,
+            temperature=temperature if do_sample else 0.0,
+            stop=stopping_criteria,
+            extra_body={
+                "include_stop_str_in_output": True,
+                "return_token_ids": True,
+                "skip_special_tokens": True
+            }
+        )
+
+        choice = completion.choices[0]
+
+        output_text = choice.text
+
+        generated_tokens = getattr(
+            choice,
+            "token_ids",
+            None
+        )
+
+        if generated_tokens is None:
+            raise RuntimeError(
+                "vLLM did not return generated token IDs."
+            )
+
+        output_tokens = torch.tensor(
+            input_ids + list(generated_tokens),
+            dtype=torch.long
+        )
+
+        return output_text, output_tokens
